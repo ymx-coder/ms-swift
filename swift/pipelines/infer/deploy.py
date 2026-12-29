@@ -232,6 +232,25 @@ class SwiftDeploy(SwiftInfer):
                     item[key] = SwiftDeploy._materialize_media(item[key], media_type, temp_dir)
             yield infer_request
 
+    async def _enter_request_media(self, stack, infer_request):
+        # Fetching URLs and writing media files is synchronous I/O.
+        task = asyncio.create_task(asyncio.to_thread(stack.enter_context, self._prepare_request_media(infer_request)))
+        try:
+            await asyncio.shield(task)
+        except asyncio.CancelledError:
+            # The worker cannot be cancelled safely while it owns the context.
+            # Wait for it before the caller can close the stack.
+            while not task.done():
+                try:
+                    await asyncio.shield(task)
+                except asyncio.CancelledError:
+                    continue
+                except Exception:
+                    break
+            if not task.cancelled():
+                task.exception()
+            raise
+
     def _post_process(self, request_info, response, return_cmpl_response: bool = False):
         args = self.args
 
@@ -295,7 +314,7 @@ class SwiftDeploy(SwiftInfer):
         infer_kwargs['pre_infer_hook'] = pre_infer_hook
         media_stack = ExitStack()
         try:
-            media_stack.enter_context(self._prepare_request_media(infer_request))
+            await self._enter_request_media(media_stack, infer_request)
             res_or_gen = await self.infer_async(infer_request, request_config, **infer_kwargs)
         except asyncio.CancelledError:
             media_stack.close()
@@ -345,7 +364,7 @@ class SwiftDeploy(SwiftInfer):
             return self.create_error_response(HTTPStatus.BAD_REQUEST, '`/infer/` does not support streaming requests.')
         with ExitStack() as media_stack:
             for infer_request in infer_requests:
-                media_stack.enter_context(self._prepare_request_media(infer_request))
+                await self._enter_request_media(media_stack, infer_request)
             return await asyncio.gather(*[self.infer_async(req, request_config) for req in infer_requests])
 
     def _warn_if_unauthenticated(self):
